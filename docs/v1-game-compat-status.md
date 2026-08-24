@@ -154,3 +154,52 @@ wrapper therefore matches V1 cadence closely and the former periodic stall is
 not present. Earlier manually triggered movement samples are not used for this
 conclusion. The sampler defaults to `--mode idle` so an omitted mode cannot
 silently reintroduce the old method.
+
+## Six-game compatibility suite awaiting manual validation
+
+On 2026-08-24 the proven external compatibility stage was specialized for the
+six remaining V1.41 games: 中国象棋, 俄罗斯, 宠物泡泡, 猫狗大战, 雷霆战机 and
+黑白子. The original payload, icon/resource envelope and game data remain
+byte-identical. A compiler-free specializer changes only the verified external
+payload path, the compiled payload length and its aligned cache-flush endpoint
+inside the known-safe Mission wrapper. Each expected instruction sequence must
+occur exactly once; the unsafe pre-stage-arena wrapper hash is rejected.
+
+The six sources use 106 unique services, all covered by the shared V1-on-V2
+rules (`unmapped=0`). The generated image adds six root payloads, six BDA
+wrappers and sixteen original resource files to A. Writes are bounded to the
+V2 A scan window `[64,1780)`; the B partition SHA-256 remains
+`A9E7E6A3B431C67050A779694F57DDA388BC80E8CD048318A5FB5CA80A4FBF3C`.
+FAT free space changed from 4,777 to 2,055 clusters, and 170 new A logical
+units were mapped. The existing playable Mission and its B-resident DataLib
+files were not changed.
+
+The private manual-test image is
+`work/v2-emulator/h1-v2-v1-games-suite.raw`, 1,107,296,256 bytes, SHA-256
+`7D5245760099F0F52C3BC490025D0F169E8E4E65C5632BDB5234095CB06518D5`.
+After one discarded instance of the known BootROM startup stall, a full restart
+booted it with 64 MiB, single-thread TCG and `instruction_clock=false`.
+`prepare_h1_v2_v1_game_suite_test.py` then reached Tools/Entertainment using
+18 fixed inputs and no screenshot-driven decisions. Gameplay, audio, exit and
+save behavior for the six new entries remain explicitly pending user testing;
+no playability claim is made yet.
+
+## Flying Video samples awaiting manual validation
+
+The stock V1.41 `飞天影音` directory was confirmed to contain exactly two AVI
+files, 8,496,944 and 14,987,940 bytes. The reproducible
+`install_h1_v2_flying_video_samples.py` tool copies both byte-identically to
+`B:\飞天影音` on top of the six-game suite while retaining the native V2
+`飞天影音.bda`. B is visible in Resource Manager whereas A is hidden. The tool
+verifies both source/readback SHA-256 values, the unchanged complete boot/A
+byte range and the bounded V2 B FTL window `[1780,4096)`.
+
+The resulting private manual-test image is
+`work/v2-emulator/h1-v2-v1-games-video-b.raw`, SHA-256
+`A7356D97C4BCD940DB908A9EE71175EF2C70F60D176906D56B05DAA6AF564AF9`.
+It retains 24,849 free B-volume FAT clusters. The superseded A-volume image was
+rejected before playback, moved to the Windows Recycle Bin and is not a test
+artifact. The corrected image booted with 64 MiB, single-thread TCG and
+`instruction_clock=false`; the fixed non-visual preparation script reached
+Tools/Entertainment. Playback cadence, audio continuity and synchronization
+are pending user validation, so no runtime-success claim is made yet.

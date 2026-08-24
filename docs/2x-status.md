@@ -828,3 +828,68 @@ conclusion. `sample_h1_mission_cadence.py` defaults to `--mode idle`:
 python scripts/sample_h1_mission_cadence.py --base-url http://127.0.0.1:8793 --duration 30 --mode idle --output work/mission-idle-v1.json
 python scripts/sample_h1_mission_cadence.py --base-url http://127.0.0.1:8796 --duration 30 --mode idle --output work/mission-idle-v2.json
 ```
+
+## Other V1 games: reusable suite image
+
+The Mission result now generalizes without six unrelated binary rewrites.
+`install_h1_v2_v1_game_suite.py` reads the other six V1.41 games and their
+resources directly from a lawful V1 NAND, verifies complete service coverage,
+and creates a copied V2 image. It retains each game's original icon, title,
+resource envelope and payload. The already verified safe external wrapper is
+specialized by replacing exactly one external path, one compiled payload-size
+instruction pair and one aligned cache-end pair; its safe-template SHA-256 is
+fixed to
+`154B601539E1B865A08D658B2C2038093C5BCA4E1C34935183977B5008E93C2C`.
+
+| Game | Payload bytes | Resource files | Wrapper SHA-256 |
+| --- | ---: | ---: | --- |
+| 中国象棋 | 77,284 | 2 | `DC261A353FC9527D4DA30C8A59B571E65EA00CBB2BF8DE522022CFF2729CCAFD` |
+| 俄罗斯 | 21,876 | 2 | `B0911EE34472B3CD36141ECE2E655C6AD8B71EE92C28D6DFA5B1977F2B77B58D` |
+| 宠物泡泡 | 97,108 | 2 | `461361F516A679E84450843C7F5AC98D081CDCF375AC2CCE2016DA1AB5E80743` |
+| 猫狗大战 | 57,940 | 2 | `3729DDA11B573020E593965E06FF4B5DA930A425FFE37D1E46C25303488E6EEF` |
+| 雷霆战机 | 117,700 | 6 | `1BCA8276DFE2CAA6E41E3ACECE195D08D7E46DED5C9F537F4045F1E4FEA6351B` |
+| 黑白子 | 41,796 | 2 | `CB8575D73F3C03FB75D52C7E5ABA21F6039A48CF9E0004A0DB3822647816A48F` |
+
+Static coverage contains 106 unique services and zero unmapped calls. The
+installer adds the six payloads, six wrappers and sixteen data files only to A,
+using the exclusive V2 A FTL end block `0x6F4`. It verifies every FAT readback,
+the unchanged firmware prefix and the unchanged B partition. The resulting
+private image SHA-256 is
+`7D5245760099F0F52C3BC490025D0F169E8E4E65C5632BDB5234095CB06518D5`;
+2,055 FAT clusters remain free.
+
+A healthy real-settings cold boot reached Tools/Entertainment through the
+fixed, non-visual preparation script. The six new games are now ready for
+manual testing in the emulator. Until those tests report results, their
+gameplay, audio, normal exit and save behavior are classified as unverified.
+
+## V1 Flying Video samples on V2
+
+The V1.41 root directory `飞天影音` contains exactly two AVI files:
+
+| File | Bytes | SHA-256 |
+| --- | ---: | --- |
+| `@ibox学习机广告.avi` | 8,496,944 | `0F74E1E937F1E640B14BC1D87BC2D290DA9A386B94D85818C98935E23A697BDF` |
+| `拜见罗宾逊一家(meet the robinsons).avi` | 14,987,940 | `9556748647CBBE90B6E118750D3E60ADDDED78EB534FD53925105B6B69048A2E` |
+
+`install_h1_v2_flying_video_samples.py` copies those two files without
+transcoding into `B:\飞天影音` on a copied V2 image. B is the volume exposed by
+the V2 Resource Manager, while A is hidden there. The tool retains the native
+V2 `飞天影音.bda`, bounds FTL writes to the V2 B window `[0x6F4,0x1000)`,
+compares every FAT readback byte and verifies that the complete boot/A byte
+range remains unchanged. The private combined image is
+`work/v2-emulator/h1-v2-v1-games-video-b.raw`, 1,107,296,256 bytes, SHA-256
+`A7356D97C4BCD940DB908A9EE71175EF2C70F60D176906D56B05DAA6AF564AF9`.
+It contains 23,484,884 original AVI bytes and retains 24,849 free B-volume FAT
+clusters. The boot/A SHA-256 is
+`1E3BC7F22A4309C22139BB452DB881F6B2110C3FD019CCD578FF8CB5CEC3E527`;
+the new B SHA-256 is
+`6F30477669E96DDF742102424D1C720433272189E4E9A3EDA487C3069116547F`.
+
+The earlier A-volume test image was rejected before playback because Resource
+Manager hides A; it is not a valid manual-test artifact and was moved to the
+Windows Recycle Bin. The corrected B-volume image booted with 64 MiB,
+single-thread TCG and `instruction_clock=false`; the fixed non-visual
+preparation script reached Tools/Entertainment. Playback cadence, audio
+continuity and audio/video sync remain pending manual validation; successful
+file installation alone is not a playback claim.
