@@ -851,12 +851,28 @@ fixed to
 | 黑白子 | 41,796 | 2 | `CB8575D73F3C03FB75D52C7E5ABA21F6039A48CF9E0004A0DB3822647816A48F` |
 
 Static coverage contains 106 unique services and zero unmapped calls. The
-installer adds the six payloads, six wrappers and sixteen data files only to A,
-using the exclusive V2 A FTL end block `0x6F4`. It verifies every FAT readback,
-the unchanged firmware prefix and the unchanged B partition. The resulting
-private image SHA-256 is
-`7D5245760099F0F52C3BC490025D0F169E8E4E65C5632BDB5234095CB06518D5`;
-2,055 FAT clusters remain free.
+release installer now uses both native V2 partitions. A holds only the six
+launchers and six external executable payloads. All sixteen packaged game
+resources are stored under `B:\应用\数据\游戏`. Each verified absolute
+`A:\应用\数据\游戏\` string in the external payloads is changed at the
+drive byte only; exact per-game occurrence counts, unchanged payload sizes and
+the absence of a residual A game-data root are required.
+
+The two write phases are isolated: A uses `[0x40,0x6F4)` and proves B
+unchanged; B uses `[0x6F4,0x1000)` and proves the complete boot/A range
+unchanged. Every launcher, executable payload and resource is reopened through
+its target FAT volume and byte-compared. The private verification image is
+`work/v2-emulator/h1-v2-v1-games-b.raw`, 1,107,296,256 bytes, SHA-256
+`7CDBA2CA81CB3E252752C39F70642FBA8648AB8CBC3F2409B241BF3C1EA0D031`.
+Its A/B region hashes are respectively
+`E37A4C6EAF5A80056C113D6612F003F7918AE8063FE0793A3F8606569BA0E108`
+and
+`E7C1275FD4BFAF705C2539BFB0606C755474A7B77D5BA0CA43F4E3652AF0A56A`.
+A retains 4,737 free FAT clusters and B retains 23,602.
+
+The complete per-game guest paths and checked payload offsets are recorded in
+`docs/20-v2-game-release.md`. Mission remains at the native Time filesystem
+slot `A:\应用\程序\中学时间.bda`, despite displaying the Mission title.
 
 A healthy real-settings cold boot reached Tools/Entertainment through the
 fixed, non-visual preparation script. The six new games are now ready for
@@ -877,19 +893,53 @@ transcoding into `B:\飞天影音` on a copied V2 image. B is the volume exposed
 the V2 Resource Manager, while A is hidden there. The tool retains the native
 V2 `飞天影音.bda`, bounds FTL writes to the V2 B window `[0x6F4,0x1000)`,
 compares every FAT readback byte and verifies that the complete boot/A byte
-range remains unchanged. The private combined image is
-`work/v2-emulator/h1-v2-v1-games-video-b.raw`, 1,107,296,256 bytes, SHA-256
-`A7356D97C4BCD940DB908A9EE71175EF2C70F60D176906D56B05DAA6AF564AF9`.
-It contains 23,484,884 original AVI bytes and retains 24,849 free B-volume FAT
-clusters. The boot/A SHA-256 is
-`1E3BC7F22A4309C22139BB452DB881F6B2110C3FD019CCD578FF8CB5CEC3E527`;
-the new B SHA-256 is
-`6F30477669E96DDF742102424D1C720433272189E4E9A3EDA487C3069116547F`.
+range remains unchanged. The former combined diagnostic image contained
+23,484,884 original AVI bytes and was used only to reproduce the emulator
+fault. It was based on the superseded A-resource game-suite image and is not a
+release artifact. A future video test must be rebuilt on the final
+`h1-v2-v1-games-b.raw` base; AVI samples are not game-release inputs.
 
 The earlier A-volume test image was rejected before playback because Resource
-Manager hides A; it is not a valid manual-test artifact and was moved to the
-Windows Recycle Bin. The corrected B-volume image booted with 64 MiB,
-single-thread TCG and `instruction_clock=false`; the fixed non-visual
-preparation script reached Tools/Entertainment. Playback cadence, audio
-continuity and audio/video sync remain pending manual validation; successful
-file installation alone is not a playback claim.
+Manager hides A; it is not a valid test artifact. The corrected B-volume image
+booted with 64 MiB, single-thread TCG and `instruction_clock=false`. The user
+then confirmed that playback repeatedly pauses at intervals and that the guest
+freezes after an AVI reaches its natural end. This reproduces the same symptom
+previously noticed during Mission movement and establishes an emulator/runtime
+problem rather than a Mission-port-specific regression.
+
+`navigate_h1_v2_flying_video.py` fixes the complete input route without
+screenshot matching: normalize the desktop, enter Tools/Entertainment, open
+Flying Video, tap its first lower menu button at `(30,250)`, wait for the
+recursive B search, tick the first result's checkbox at `(22,105)`, then tap
+the reliable inner Open point `(450,250)`. Merely highlighting the row is not
+enough, and the edge point `(455,258)` can be dropped.
+
+## Emulator issues deliberately left open
+
+The playback/cadence repair was stopped at the user's request; the following
+evidence is retained so a later AI does not repeat the experiments.
+
+- The native Windows ARM64 QEMU runtime was built and tested with the same real
+  H1 settings: 64 MiB, single-thread TCG and
+  `instruction_clock=false`. It did not fix either periodic AVI pauses or the
+  natural-end freeze.
+- At the final AVI frame (01:00), diagnostics reported audio FIFO depth 30 and
+  DMA complete/rearm counts 1233/1232. The guest did not recover after the file
+  ended.
+- An isolated build restoring the older AIC boundary-drain behavior produced
+  894 underruns in roughly 17 seconds, then the guest stalled/entered reserved
+  instruction handling. That change was rejected; the maintained source and
+  runtime were restored to the stable baseline.
+- A failed BootROM start can retain the `请重新设置时间！` frame while the CPU
+  loops at PC `0x81002834` with EPC `0x8100305C` and Cause ExcCode 10
+  (reserved instruction). The bytes mapped at those virtual addresses are data,
+  not code, and the guest instruction counter stops near 6.6 million. Backend
+  key events still increment, so this is not an input mapping failure.
+- `prepare_h1_v2_desktop.py` now compares instruction progress before
+  navigation and performs at most three fixed resets. It also checks progress
+  after desktop normalization. A non-progressing boot is discarded rather than
+  diagnosed by repeated screenshots.
+
+No emulator/QEMU process is required for packaging. Cadence, AIC and AVI
+natural-end work should remain a separate future investigation from the
+V1-on-V2 game release.

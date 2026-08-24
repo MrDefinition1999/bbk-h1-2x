@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install the six non-Mission V1 games and their resources on a copied V2 NAND."""
+"""Install six V1 games with B-resident resources on a copied V2 NAND."""
 
 from __future__ import annotations
 
@@ -51,6 +51,10 @@ OLD_GAME_SIZE = 0x79374
 OLD_SIZE_SEQUENCE = struct.pack("<II", 0x3C010007, 0x34339374)
 OLD_CACHE_END = 0x83C793A0
 OLD_CACHE_SEQUENCE = struct.pack("<II", 0x3C0183C7, 0x342293A0)
+RESOURCE_ROOT_A = "A:\\应用\\数据\\游戏\\".encode("gbk")
+RESOURCE_ROOT_B = "B:\\应用\\数据\\游戏\\".encode("gbk")
+PROGRAM_DIRECTORY = "应用\\程序"
+GAME_DATA_DIRECTORY = "应用\\数据\\游戏"
 
 
 @dataclass(frozen=True)
@@ -58,17 +62,29 @@ class GameSpec:
     name: str
     payload_name: str
     resources: tuple[str, ...]
+    expected_absolute_paths: int
 
     @property
     def guest_payload_path(self) -> str:
         return "A:\\" + self.payload_name
 
+    @property
+    def guest_wrapper_path(self) -> str:
+        return f"A:\\{PROGRAM_DIRECTORY}\\{self.name}.bda"
+
+    @property
+    def guest_resource_paths(self) -> tuple[str, ...]:
+        return tuple(
+            f"B:\\{GAME_DATA_DIRECTORY}\\{resource}"
+            for resource in self.resources
+        )
+
 
 GAMES = (
-    GameSpec("中国象棋", "CHESS1.BIN", ("cheRes.lib", "CheSnd.lib")),
-    GameSpec("俄罗斯", "TETRIS.BIN", ("els.lib", "elssound.lib")),
-    GameSpec("宠物泡泡", "PETPOP.BIN", ("popo.lib", "posnd.lib")),
-    GameSpec("猫狗大战", "CATDOG.BIN", ("dvc.lib", "dvcsnd.lib")),
+    GameSpec("中国象棋", "CHESS1.BIN", ("cheRes.lib", "CheSnd.lib"), 2),
+    GameSpec("俄罗斯", "TETRIS.BIN", ("els.lib", "elssound.lib"), 1),
+    GameSpec("宠物泡泡", "PETPOP.BIN", ("popo.lib", "posnd.lib"), 3),
+    GameSpec("猫狗大战", "CATDOG.BIN", ("dvc.lib", "dvcsnd.lib"), 2),
     GameSpec(
         "雷霆战机",
         "FLYJET.BIN",
@@ -80,8 +96,9 @@ GAMES = (
             "flydata4.lib",
             "FlySound.lib",
         ),
+        1,
     ),
-    GameSpec("黑白子", "BWGAME.BIN", ("black.lib", "blacksound.lib")),
+    GameSpec("黑白子", "BWGAME.BIN", ("black.lib", "blacksound.lib"), 1),
 )
 
 
@@ -163,11 +180,44 @@ def patch_external_payload(template: bytes, guest_path: str, game_size: int) -> 
     return patched
 
 
+def patch_game_resource_drive(
+    payload: bytes, expected_paths: int
+) -> tuple[bytes, list[int], list[str]]:
+    """Rewrite only verified absolute game-data roots from A: to B:."""
+    offsets: list[int] = []
+    paths: list[str] = []
+    start = 0
+    while True:
+        offset = payload.find(RESOURCE_ROOT_A, start)
+        if offset < 0:
+            break
+        offsets.append(offset)
+        end = payload.find(b"\0", offset, min(len(payload), offset + 256))
+        if end < 0:
+            raise ValueError(f"unterminated resource path at payload offset 0x{offset:X}")
+        paths.append(payload[offset:end].decode("gbk"))
+        start = offset + len(RESOURCE_ROOT_A)
+    if len(offsets) != expected_paths:
+        raise ValueError(
+            f"expected {expected_paths} absolute A: game-data paths, found {len(offsets)}"
+        )
+    patched = payload.replace(RESOURCE_ROOT_A, RESOURCE_ROOT_B)
+    if len(patched) != len(payload):
+        raise AssertionError("resource-drive rewrite changed payload size")
+    if RESOURCE_ROOT_A in patched:
+        raise AssertionError("an A: game-data root remains after rewriting")
+    changed = [index for index, pair in enumerate(zip(payload, patched)) if pair[0] != pair[1]]
+    if changed != offsets:
+        raise AssertionError("resource-drive rewrite changed bytes outside drive letters")
+    return patched, offsets, paths
+
+
 def build_wrapper(
     source_bda: bytes,
     safe_wrapper: bytes,
     guest_path: str,
     output: Path,
+    game_payload: bytes | None = None,
 ) -> dict[str, object]:
     source_header = decode_header(source_bda)
     source_words = struct.unpack_from("<11I", source_header)
@@ -175,7 +225,11 @@ def build_wrapper(
     resource_offset = source_words[6]
     if source_payload_offset != PAYLOAD_OFFSET or not 0x88 <= resource_offset <= PAYLOAD_OFFSET:
         raise ValueError("V1 game does not use the shared 0x785C payload layout")
-    game_payload = source_bda[source_payload_offset:]
+    source_game_payload = source_bda[source_payload_offset:]
+    if game_payload is None:
+        game_payload = source_game_payload
+    if len(game_payload) != len(source_game_payload):
+        raise ValueError("patched V1 game payload changed size")
     if V1_ENTRY_VA + len(game_payload) > COMPATIBILITY_BASE:
         raise ValueError("V1 game payload overlaps the compatibility-table arena")
 
@@ -253,6 +307,7 @@ def install_suite(
     manifest_path: Path,
     scan_start_block: int,
     scan_end_block: int,
+    b_scan_end_block: int,
     v1_scan_start_block: int,
     ecc_helper: Path | None,
 ) -> dict[str, object]:
@@ -279,138 +334,240 @@ def install_suite(
                     v1_scan_start_block,
                 )
 
+    if not scan_start_block < scan_end_block < b_scan_end_block:
+        raise ValueError("A/B scan windows must be ordered and non-empty")
+
     with tempfile.TemporaryDirectory(prefix="h1-v2-v1-suite-") as temporary:
         stage = Path(temporary)
         source_paths = []
         wrappers: dict[str, tuple[bytes, dict[str, object]]] = {}
+        patched_payloads: dict[str, bytes] = {}
+        path_rewrites: dict[str, dict[str, object]] = {}
         for spec in GAMES:
             source_data, _ = source_games[spec.name]
             source_path = stage / f"{spec.name}.bda"
             source_path.write_bytes(source_data)
             source_paths.append(source_path)
+            original_payload = source_data[PAYLOAD_OFFSET:]
+            patched_payload, offsets, original_paths = patch_game_resource_drive(
+                original_payload, spec.expected_absolute_paths
+            )
+            patched_payloads[spec.name] = patched_payload
+            path_rewrites[spec.name] = {
+                "count": len(offsets),
+                "payload_offsets": [f"0x{offset:X}" for offset in offsets],
+                "old_paths": original_paths,
+                "new_paths": ["B:" + path[2:] for path in original_paths],
+            }
             wrapper_path = stage / "wrappers" / f"{spec.name}.bda"
             wrapper_report = build_wrapper(
-                source_data, safe_wrapper, spec.guest_payload_path, wrapper_path
+                source_data,
+                safe_wrapper,
+                spec.guest_payload_path,
+                wrapper_path,
+                patched_payload,
             )
             wrappers[spec.name] = (wrapper_path.read_bytes(), wrapper_report)
         coverage = build_report(source_paths)
         if coverage["unmapped"]:
-            raise ValueError(f"compatibility coverage has {len(coverage['unmapped'])} unmapped services")
+            raise ValueError(
+                f"compatibility coverage has {len(coverage['unmapped'])} unmapped services"
+            )
 
-        template_prefix = hash_region(template, 0, scan_start_block * RAW_ERASE_BLOCK_SIZE)
+        a_offset = scan_start_block * RAW_ERASE_BLOCK_SIZE
         b_offset = scan_end_block * RAW_ERASE_BLOCK_SIZE
+        template_boot = hash_region(template, 0, a_offset)
         template_b = hash_region(template, b_offset)
+        output.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(template, output)
-        expected: dict[str, bytes] = {}
         chains: dict[str, dict[str, int]] = {}
-        volume = LogicalVolume(
+
+        expected_a: dict[str, bytes] = {}
+        a_volume = LogicalVolume(
             output,
             scan_start_block,
             writable=True,
             scan_end_block=scan_end_block,
         )
         try:
-            tree = FatTree(volume)
-            free = tree.free_clusters()
-            free_before = len(free)
-            program_cluster = tree.resolve("应用\\程序").first_cluster
-            game_cluster = tree.resolve("应用\\数据\\游戏").first_cluster
-
+            a_tree = FatTree(a_volume)
+            a_free = a_tree.free_clusters()
+            a_free_before = len(a_free)
+            program_cluster = a_tree.resolve(PROGRAM_DIRECTORY).first_cluster
             for spec in GAMES:
-                source_data, source_entry = source_games[spec.name]
-                game_payload = source_data[PAYLOAD_OFFSET:]
-                payload_path = spec.payload_name
+                source_entry = source_games[spec.name][1]
+                payload = patched_payloads[spec.name]
+                payload_internal = spec.payload_name
                 try:
-                    tree.resolve(payload_path)
-                    raise FileExistsError(payload_path)
+                    a_tree.resolve(payload_internal)
+                    raise FileExistsError(spec.guest_payload_path)
                 except FileNotFoundError:
                     pass
                 chain = add_file(
-                    tree, free, None, None, short_ascii(payload_path), game_payload
+                    a_tree,
+                    a_free,
+                    None,
+                    None,
+                    short_ascii(payload_internal),
+                    payload,
                 )
-                expected[payload_path] = game_payload
-                chains[payload_path] = {"first": chain[0], "clusters": len(chain)}
+                expected_a[payload_internal] = payload
+                chains[spec.guest_payload_path] = {
+                    "first": chain[0],
+                    "clusters": len(chain),
+                }
 
                 wrapper_name = f"{spec.name}.bda"
-                wrapper_path = f"应用\\程序\\{wrapper_name}"
+                wrapper_internal = f"{PROGRAM_DIRECTORY}\\{wrapper_name}"
                 try:
-                    tree.resolve(wrapper_path)
-                    raise FileExistsError(wrapper_path)
+                    a_tree.resolve(wrapper_internal)
+                    raise FileExistsError(spec.guest_wrapper_path)
                 except FileNotFoundError:
                     pass
                 wrapper_data = wrappers[spec.name][0]
                 chain = add_file(
-                    tree,
-                    free,
+                    a_tree,
+                    a_free,
                     program_cluster,
                     source_entry.long_name or wrapper_name,
                     source_entry.short_raw,
                     wrapper_data,
                 )
-                expected[wrapper_path] = wrapper_data
-                chains[wrapper_path] = {"first": chain[0], "clusters": len(chain)}
-
-            for resource, (payload, source_entry) in resource_files.items():
-                target = f"应用\\数据\\游戏\\{resource}"
-                try:
-                    tree.resolve(target)
-                    raise FileExistsError(target)
-                except FileNotFoundError:
-                    pass
-                chain = add_file(
-                    tree,
-                    free,
-                    game_cluster,
-                    source_entry.long_name or resource,
-                    source_entry.short_raw,
-                    payload,
-                )
-                expected[target] = payload
-                chains[target] = {"first": chain[0], "clusters": len(chain)}
-
-            tree.write_fat()
-            sequences = [record.sequence or 0 for record in volume.result.mapping.values()]
+                expected_a[wrapper_internal] = wrapper_data
+                chains[spec.guest_wrapper_path] = {
+                    "first": chain[0],
+                    "clusters": len(chain),
+                }
+            a_tree.write_fat()
+            sequences = [
+                record.sequence or 0 for record in a_volume.result.mapping.values()
+            ]
             sequence = ((max(sequences) if sequences else 0) + 1) & 0xFFFF or 1
-            write_report = volume.flush(ecc_helper, sequence)
-            free_after = len(free)
+            a_write_report = a_volume.flush(ecc_helper, sequence)
+            a_free_after = len(a_free)
         except Exception:
-            volume.close()
+            a_volume.close()
             output.unlink(missing_ok=True)
             raise
 
-        checked = LogicalVolume(
+        checked_a = LogicalVolume(
             output,
             scan_start_block,
             writable=False,
             scan_end_block=scan_end_block,
         )
         try:
-            checked_tree = FatTree(checked)
-            readback = {}
-            for path, wanted in expected.items():
-                entry = checked_tree.resolve(path)
-                observed = checked_tree.read_file(entry)
+            checked_a_tree = FatTree(checked_a)
+            a_readback: dict[str, dict[str, object]] = {}
+            for path, wanted in expected_a.items():
+                entry = checked_a_tree.resolve(path)
+                observed = checked_a_tree.read_file(entry)
                 if observed != wanted:
-                    raise IOError(f"readback mismatch for {path}")
-                readback[path] = {
+                    raise IOError(f"A: readback mismatch for {path}")
+                full_path = f"A:\\{path}"
+                a_readback[full_path] = {
                     "bytes": len(observed),
                     "sha256": sha256_bytes(observed),
                     "first_cluster": entry.first_cluster,
                 }
-            mapped_after = len(checked.result.mapping)
+            a_mapped_after = len(checked_a.result.mapping)
         finally:
-            checked.close()
+            checked_a.close()
 
-    if hash_region(output, 0, scan_start_block * RAW_ERASE_BLOCK_SIZE) != template_prefix:
+        if hash_region(output, 0, a_offset) != template_boot:
+            output.unlink(missing_ok=True)
+            raise IOError("boot prefix changed while adding A-volume executables")
+        post_a_prefix = hash_region(output, 0, b_offset)
+        if hash_region(output, b_offset) != template_b:
+            output.unlink(missing_ok=True)
+            raise IOError("B partition changed while adding A-volume executables")
+
+        expected_b: dict[str, bytes] = {}
+        b_volume = LogicalVolume(
+            output,
+            scan_end_block,
+            writable=True,
+            scan_end_block=b_scan_end_block,
+        )
+        try:
+            b_tree = FatTree(b_volume)
+            b_free = b_tree.free_clusters()
+            b_free_before = len(b_free)
+            game_cluster = b_tree.resolve(GAME_DATA_DIRECTORY).first_cluster
+            for resource, (payload, source_entry) in resource_files.items():
+                target_name = source_entry.long_name or resource
+                target = f"{GAME_DATA_DIRECTORY}\\{target_name}"
+                try:
+                    b_tree.resolve(target)
+                    raise FileExistsError(f"B:\\{target}")
+                except FileNotFoundError:
+                    pass
+                chain = add_file(
+                    b_tree,
+                    b_free,
+                    game_cluster,
+                    target_name,
+                    source_entry.short_raw,
+                    payload,
+                )
+                expected_b[target] = payload
+                chains[f"B:\\{target}"] = {
+                    "first": chain[0],
+                    "clusters": len(chain),
+                }
+            b_tree.write_fat()
+            sequences = [
+                record.sequence or 0 for record in b_volume.result.mapping.values()
+            ]
+            sequence = ((max(sequences) if sequences else 0) + 1) & 0xFFFF or 1
+            b_write_report = b_volume.flush(ecc_helper, sequence)
+            b_free_after = len(b_free)
+        except Exception:
+            b_volume.close()
+            output.unlink(missing_ok=True)
+            raise
+
+        checked_b = LogicalVolume(
+            output,
+            scan_end_block,
+            writable=False,
+            scan_end_block=b_scan_end_block,
+        )
+        try:
+            checked_b_tree = FatTree(checked_b)
+            b_readback: dict[str, dict[str, object]] = {}
+            for path, wanted in expected_b.items():
+                entry = checked_b_tree.resolve(path)
+                observed = checked_b_tree.read_file(entry)
+                if observed != wanted:
+                    raise IOError(f"B: readback mismatch for {path}")
+                full_path = f"B:\\{path}"
+                b_readback[full_path] = {
+                    "bytes": len(observed),
+                    "sha256": sha256_bytes(observed),
+                    "first_cluster": entry.first_cluster,
+                }
+            b_mapped_after = len(checked_b.result.mapping)
+        finally:
+            checked_b.close()
+
+    if hash_region(output, 0, b_offset) != post_a_prefix:
         output.unlink(missing_ok=True)
-        raise IOError("boot/firmware prefix changed while adding A-volume files")
+        raise IOError("boot/A byte range changed while adding B-volume resources")
     output_b = hash_region(output, b_offset)
-    if output_b != template_b:
+    if output_b == template_b:
         output.unlink(missing_ok=True)
-        raise IOError("B partition changed while adding A-volume files")
+        raise IOError("B partition did not change while adding game resources")
 
+    installed_files = {**a_readback, **b_readback}
+    resource_full_paths = {
+        resource: next(
+            path for path in b_readback if path.casefold().endswith(("\\" + resource).casefold())
+        )
+        for resource in resource_files
+    }
     report = {
-        "format": "h1-v2-v1-game-suite-v1",
+        "format": "h1-v2-v1-game-suite-v2",
         "template_name": template.name,
         "template_sha256": sha256_file(template),
         "output_name": output.name,
@@ -420,8 +577,14 @@ def install_suite(
         "v1_image_sha256": sha256_file(v1_image),
         "safe_wrapper_sha256": wrapper_sha,
         "scan_window": {
-            "start_block": scan_start_block,
-            "end_block_exclusive": scan_end_block,
+            "A:": {
+                "start_block": scan_start_block,
+                "end_block_exclusive": scan_end_block,
+            },
+            "B:": {
+                "start_block": scan_end_block,
+                "end_block_exclusive": b_scan_end_block,
+            },
         },
         "coverage": {
             "games": len(coverage["games"]),
@@ -433,18 +596,38 @@ def install_suite(
             {
                 "name": spec.name,
                 **wrappers[spec.name][1],
-                "resources": list(spec.resources),
+                "wrapper_path": spec.guest_wrapper_path,
+                "payload_path": spec.guest_payload_path,
+                "resource_paths": [
+                    resource_full_paths[resource] for resource in spec.resources
+                ],
+                "absolute_path_rewrites": path_rewrites[spec.name],
             }
             for spec in GAMES
         ],
-        "installed_files": readback,
+        "installed_files": installed_files,
         "chains": chains,
-        "fat_free_clusters_before": free_before,
-        "fat_free_clusters_after": free_after,
-        "ftl_mapped_logical_units_after": mapped_after,
-        "write": write_report,
-        "boot_prefix_sha256": template_prefix,
-        "b_partition_sha256": output_b,
+        "volumes": {
+            "A:": {
+                "role": "launchers-and-executable-payloads",
+                "fat_free_clusters_before": a_free_before,
+                "fat_free_clusters_after": a_free_after,
+                "ftl_mapped_logical_units_after": a_mapped_after,
+                "write": a_write_report,
+                "sha256": hash_region(output, a_offset, b_offset - a_offset),
+            },
+            "B:": {
+                "role": "all-game-resources",
+                "fat_free_clusters_before": b_free_before,
+                "fat_free_clusters_after": b_free_after,
+                "ftl_mapped_logical_units_after": b_mapped_after,
+                "write": b_write_report,
+                "sha256": output_b,
+            },
+        },
+        "boot_prefix_sha256": template_boot,
+        "template_b_partition_sha256": template_b,
+        "resource_policy": "all packaged game resources are B:-resident",
         "mission_install_preserved": True,
     }
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
@@ -463,6 +646,7 @@ def main() -> int:
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--scan-start-block", type=lambda value: int(value, 0), default=0x40)
     parser.add_argument("--scan-end-block", type=lambda value: int(value, 0), default=0x6F4)
+    parser.add_argument("--b-scan-end-block", type=lambda value: int(value, 0), default=0x1000)
     parser.add_argument("--v1-scan-start-block", type=lambda value: int(value, 0), default=0x40)
     parser.add_argument("--ecc-helper", type=Path, default=default_ecc_helper())
     parser.add_argument("--python-ecc", action="store_true")
@@ -475,6 +659,7 @@ def main() -> int:
         args.manifest.resolve(),
         args.scan_start_block,
         args.scan_end_block,
+        args.b_scan_end_block,
         args.v1_scan_start_block,
         None if args.python_ecc else args.ecc_helper.resolve(strict=True),
     )
